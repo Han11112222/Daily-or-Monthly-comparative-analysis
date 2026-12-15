@@ -514,6 +514,21 @@ def _pick_complete_years(df_daily: pd.DataFrame, target_year: int, target_month:
     return sorted(complete), sorted(partial)
 
 
+def _allocate_daily_mj(ratio: pd.Series, plan_total_mj: float) -> pd.Series:
+    """
+    월 계획(MJ)을 일별비율로 나누되 GJ 정수 단위로 배분하고,
+    그 달 '마지막 일자'에 나머지를 몰아서 월 합계(GJ)가 계획과 정확히 일치하게 함.
+    (입력 ratio 는 일자 오름차순이어야 함. 반환은 MJ = GJ × 1000)
+    """
+    if pd.isna(plan_total_mj):
+        return pd.Series(np.nan, index=ratio.index)
+
+    plan_gj = float(round(plan_total_mj * MJ_TO_GJ))
+    daily_gj = (ratio * plan_gj).round(0)
+    daily_gj.iloc[-1] = plan_gj - daily_gj.iloc[:-1].sum()
+    return daily_gj / MJ_TO_GJ
+
+
 def make_daily_plan_table(
     df_daily: pd.DataFrame,
     df_plan: pd.DataFrame,
@@ -650,16 +665,10 @@ def make_daily_plan_table(
     row_plan = df_plan[(df_plan["연"] == target_year) & (df_plan["월"] == target_month)]
     plan_total = float(row_plan[plan_col].iloc[0]) if (not row_plan.empty and pd.notna(row_plan[plan_col].iloc[0])) else np.nan
 
-    df_target["예상공급량(MJ)"] = (df_target["일별비율"] * plan_total).round(0)
-
-    # 반올림 오차 때문에 월 합계가 계획과 어긋나지 않도록, 비율이 가장 큰 날에 차이를 몰아줌
-    if pd.notna(plan_total):
-        diff = round(plan_total) - df_target["예상공급량(MJ)"].sum()
-        if diff != 0:
-            idx_max = df_target["일별비율"].idxmax()
-            df_target.loc[idx_max, "예상공급량(MJ)"] += diff
-
     df_target = df_target.sort_values("일").reset_index(drop=True)
+
+    # GJ 정수로 배분하고, 마지막 일자에서 월 합계(GJ)를 계획과 딱 맞춤
+    df_target["예상공급량(MJ)"] = _allocate_daily_mj(df_target["일별비율"], plan_total)
 
     df_result = df_target[RESULT_COLS].copy()
 
@@ -719,7 +728,8 @@ def _build_year_daily_plan(df_daily: pd.DataFrame, df_plan: pd.DataFrame, target
             tmp["일별비율"] = 1.0 / last_day if last_day > 0 else 0.0
             tmp["최근N년_총공급량(MJ)"] = np.nan
             tmp["최근N년_평균공급량(MJ)"] = np.nan
-            tmp["예상공급량(MJ)"] = (tmp["일별비율"] * plan_total_mj).round(0) if pd.notna(plan_total_mj) else np.nan
+            tmp = tmp.sort_values("일").reset_index(drop=True)
+            tmp["예상공급량(MJ)"] = _allocate_daily_mj(tmp["일별비율"], plan_total_mj)
 
             df_res = tmp[RESULT_COLS].copy()
 
@@ -1111,7 +1121,7 @@ def tab_daily_plan(df_daily: pd.DataFrame):
   기본은 **'요일 + 그 달의 n번째(1째 월요일, 2째 월요일...)' 기준 평균**
 - 일부 케이스 데이터가 부족하면 **'요일 평균'으로 보정**
 - 마지막에 **일별비율 합계가 1이 되도록 정규화(raw / SUM(raw))**
-- **월 사업계획 × 일별비율**로 일별 예상공급량 산출 (반올림 차이는 비율이 가장 큰 날에 반영해 월 합계 = 계획)
+- **월 사업계획 × 일별비율**로 일별 예상공급량(GJ, 정수) 산출 → **그 달 마지막 일자 물량으로 보정해 월 합계(GJ)가 사업계획과 정확히 일치**
         """.strip()
     )
 
