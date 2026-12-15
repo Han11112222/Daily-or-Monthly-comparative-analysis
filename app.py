@@ -15,6 +15,37 @@ from openpyxl.styles import Alignment, Font, Border, Side, PatternFill
 MJ_PER_NM3 = 42.563          # MJ / Nm3
 MJ_TO_GJ = 1.0 / 1000.0      # MJ → GJ
 
+# 사업계획 컬럼명(내부 표준명)
+PLAN_COL = "계획(사업계획제출_MJ)"
+
+# ─────────────────────────────────────────────
+# 연도별 월별 사업계획 기본값 (단위: GJ, 1월~12월 순서)
+#  - 여기에 적힌 연도는 엑셀 파일 값보다 이 값을 우선 사용
+#  - 매월 말 수정할 때는 화면의 입력표에서 바로 고치거나, 아래 숫자를 바꾸면 됨
+# ─────────────────────────────────────────────
+DEFAULT_PLAN_GJ = {
+    2027: [
+        7_391_831, 5_828_572, 4_737_075, 2_865_176, 2_227_489, 1_973_544,
+        1_895_894, 1_769_616, 1_808_318, 2_550_521, 3_959_297, 6_623_907,
+    ],  # 연간합계 43,631,240 GJ
+}
+
+# ─────────────────────────────────────────────
+# 구글 스프레드시트 (raw data)
+#  - '링크가 있는 모든 사용자 → 뷰어' 로 공유되어 있어야 CSV로 읽힘
+#  - 시트 ID/탭(gid)이 바뀌면 아래 값만 바꾸거나 .streamlit/secrets.toml 에
+#    SUPPLY_SHEET_ID, SUPPLY_SHEET_GID 로 넣어도 됨
+# ─────────────────────────────────────────────
+DEFAULT_SHEET_ID = "13HrIz6OytYDykXeXzXJ02I6XbaKin1YaKBoO2kBd6Bs"
+DEFAULT_SHEET_GID = "0"
+
+
+def _secret(key: str, default: str) -> str:
+    try:
+        return str(st.secrets.get(key, default))
+    except Exception:
+        return default
+
 
 def mj_to_gj(x):
     try:
@@ -30,6 +61,13 @@ def mj_to_m3(x):
         return np.nan
 
 
+def _df_map(df: pd.DataFrame, func):
+    """pandas 버전(applymap → map) 호환용"""
+    if hasattr(df, "map"):
+        return df.map(func)
+    return df.applymap(func)
+
+
 # ─────────────────────────────────────────────
 # 기본 설정
 # ─────────────────────────────────────────────
@@ -42,14 +80,22 @@ st.set_page_config(
 # ─────────────────────────────────────────────
 # 데이터 불러오기
 # ─────────────────────────────────────────────
-@st.cache_data
-def load_daily_data():
-    excel_path = Path(__file__).parent / "공급량(일일실적).xlsx"
-    df_raw = pd.read_excel(excel_path)
+def _to_num(s: pd.Series) -> pd.Series:
+    """'1,234' 같은 문자열/빈칸까지 안전하게 숫자로 변환"""
+    return pd.to_numeric(s.astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
 
-    # 내부 계산은 MJ 유지 (표기/다운로드는 GJ 및 m³로 변환)
-    df_raw = df_raw[["일자", "공급량(MJ)", "공급량(M3)", "평균기온(℃)"]].copy()
-    df_raw["일자"] = pd.to_datetime(df_raw["일자"])
+
+def _prepare_daily(df_raw: pd.DataFrame):
+    need = ["일자", "공급량(MJ)", "공급량(M3)", "평균기온(℃)"]
+    df_raw = df_raw[need].copy()
+    df_raw["일자"] = pd.to_datetime(df_raw["일자"], errors="coerce")
+    df_raw = df_raw.dropna(subset=["일자"]).copy()
+
+    for c in ["공급량(MJ)", "공급량(M3)", "평균기온(℃)"]:
+        df_raw[c] = _to_num(df_raw[c])
+
+    # 같은 날짜가 중복되면 마지막 값 사용
+    df_raw = df_raw.drop_duplicates(subset=["일자"], keep="last").sort_values("일자")
 
     df_raw["연도"] = df_raw["일자"].dt.year
     df_raw["월"] = df_raw["일자"].dt.month
@@ -58,6 +104,32 @@ def load_daily_data():
     df_temp_all = df_raw.dropna(subset=["평균기온(℃)"]).copy()
     df_model = df_temp_all.dropna(subset=["공급량(MJ)"]).copy()
     return df_model, df_temp_all
+
+
+@st.cache_data(ttl=600, show_spinner="구글 시트에서 일일실적 불러오는 중...")
+def load_daily_data():
+    """
+    1순위: 구글 스프레드시트(CSV export)  → 10분 캐시
+    2순위: 같은 폴더의 '공급량(일일실적).xlsx' (시트 접속 실패 시 비상용)
+    반환: (공급량 있는 데이터, 기온 있는 전체 데이터, 데이터 출처 문구)
+    """
+    sheet_id = _secret("SUPPLY_SHEET_ID", DEFAULT_SHEET_ID)
+    gid = _secret("SUPPLY_SHEET_GID", DEFAULT_SHEET_GID)
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+
+    need = ["일자", "공급량(MJ)", "공급량(M3)", "평균기온(℃)"]
+    try:
+        df_raw = pd.read_csv(url, usecols=need)
+        df_model, df_temp_all = _prepare_daily(df_raw)
+        if df_model.empty:
+            raise ValueError("시트에서 공급량 데이터를 읽지 못함")
+        return df_model, df_temp_all, "구글 스프레드시트"
+    except Exception as e:
+        excel_path = Path(__file__).parent / "공급량(일일실적).xlsx"
+        if excel_path.exists():
+            df_model, df_temp_all = _prepare_daily(pd.read_excel(excel_path))
+            return df_model, df_temp_all, f"로컬 엑셀(시트 접속 실패: {type(e).__name__})"
+        raise
 
 
 @st.cache_data
@@ -70,33 +142,98 @@ def load_corr_data() -> pd.DataFrame | None:
 
 @st.cache_data
 def load_monthly_plan() -> pd.DataFrame:
+    """
+    사업계획(월별) 엑셀. 파일/시트가 없거나 해당 연도가 없어도 앱이 죽지 않도록
+    빈 표를 돌려주고, 화면에서 직접 입력할 수 있게 함.
+    반환 컬럼: 연, 월, PLAN_COL(MJ)
+    """
     excel_path = Path(__file__).parent / "공급량(계획_실적).xlsx"
-    df = pd.read_excel(excel_path, sheet_name="월별계획_실적")
+    empty = pd.DataFrame({"연": pd.Series(dtype=int), "월": pd.Series(dtype=int), PLAN_COL: pd.Series(dtype=float)})
+    if not excel_path.exists():
+        return empty
+    try:
+        df = pd.read_excel(excel_path, sheet_name="월별계획_실적")
+    except Exception:
+        return empty
+
     df["연"] = df["연"].astype(int)
     df["월"] = df["월"].astype(int)
-    return df
+    plan_col = _find_plan_col(df)
+    if plan_col not in df.columns:
+        return empty
+    out = df[["연", "월", plan_col]].rename(columns={plan_col: PLAN_COL}).copy()
+    out[PLAN_COL] = pd.to_numeric(out[PLAN_COL], errors="coerce")
+    return out
 
 
 @st.cache_data
 def load_effective_calendar() -> pd.DataFrame | None:
+    """
+    공휴일/명절 달력.
+    - effective_days_calendar.xlsx 에 있는 연도는 그대로 사용
+    - 엑셀에 없는 연도(예: 2027)는 'holidays' 패키지가 설치돼 있으면 자동 보충
+      (pip install holidays)
+    """
+    frames = []
+    covered_years = set()
+
     excel_path = Path(__file__).parent / "effective_days_calendar.xlsx"
-    if not excel_path.exists():
+    if excel_path.exists():
+        df = pd.read_excel(excel_path)
+        if "날짜" in df.columns:
+            df["일자"] = pd.to_datetime(df["날짜"].astype(str), format="%Y%m%d", errors="coerce")
+            for col in ["공휴일여부", "명절여부"]:
+                if col not in df.columns:
+                    df[col] = False
+            df["공휴일여부"] = df["공휴일여부"].fillna(False).astype(bool)
+            df["명절여부"] = df["명절여부"].fillna(False).astype(bool)
+            df = df.dropna(subset=["일자"])
+            frames.append(df[["일자", "공휴일여부", "명절여부"]].copy())
+            covered_years = set(df["일자"].dt.year.astype(int).unique().tolist())
+
+    # 엑셀에 없는 연도 보충
+    try:
+        import holidays  # type: ignore
+
+        need_years = [y for y in range(2000, 2036) if y not in covered_years]
+        rows = []
+        for y in need_years:
+            kr = holidays.country_holidays("KR", years=y)
+            for d, name in kr.items():
+                nm = str(name)
+                is_fest = any(k in nm for k in ["설날", "추석", "Korean New Year", "Chuseok", "Seollal"])
+                rows.append({"일자": pd.Timestamp(d), "공휴일여부": True, "명절여부": is_fest})
+        if rows:
+            frames.append(pd.DataFrame(rows))
+    except Exception:
+        pass
+
+    if not frames:
         return None
 
-    df = pd.read_excel(excel_path)
-    if "날짜" not in df.columns:
-        return None
+    cal = pd.concat(frames, ignore_index=True)
+    cal = cal.groupby("일자", as_index=False)[["공휴일여부", "명절여부"]].max()
+    return cal
 
-    df["일자"] = pd.to_datetime(df["날짜"].astype(str), format="%Y%m%d", errors="coerce")
 
-    for col in ["공휴일여부", "명절여부"]:
-        if col not in df.columns:
-            df[col] = False
+def _calendar_covers_year(year: int) -> bool:
+    cal = load_effective_calendar()
+    if cal is None or cal.empty:
+        return False
+    return bool((cal["일자"].dt.year == year).any())
 
-    df["공휴일여부"] = df["공휴일여부"].fillna(False).astype(bool)
-    df["명절여부"] = df["명절여부"].fillna(False).astype(bool)
 
-    return df[["일자", "공휴일여부", "명절여부"]].copy()
+def _attach_calendar(df: pd.DataFrame) -> pd.DataFrame:
+    """일자 기준으로 공휴일여부/명절여부 컬럼을 붙임 (없으면 False)"""
+    out = df.copy()
+    cal = load_effective_calendar()
+    if cal is not None and not cal.empty:
+        out = out.merge(cal, on="일자", how="left")
+    for c in ["공휴일여부", "명절여부"]:
+        if c not in out.columns:
+            out[c] = False
+        out[c] = out[c].fillna(False).astype(bool)
+    return out
 
 
 # ─────────────────────────────────────────────
@@ -200,7 +337,7 @@ def _format_excel_sheet(ws, freeze="A2", center=True, width_map=None):
 
 def _find_plan_col(df_plan: pd.DataFrame) -> str:
     candidates = [
-        "계획(사업계획제출_MJ)",
+        PLAN_COL,
         "계획(사업계획제출)",
         "계획_MJ",
         "계획",
@@ -208,8 +345,8 @@ def _find_plan_col(df_plan: pd.DataFrame) -> str:
     for c in candidates:
         if c in df_plan.columns:
             return c
-    nums = [c for c in df_plan.columns if pd.api.types.is_numeric_dtype(df_plan[c])]
-    return nums[0] if nums else "계획(사업계획제출_MJ)"
+    nums = [c for c in df_plan.columns if pd.api.types.is_numeric_dtype(df_plan[c]) and c not in ("연", "월")]
+    return nums[0] if nums else PLAN_COL
 
 
 def make_month_plan_horizontal(df_plan: pd.DataFrame, target_year: int, plan_col: str) -> pd.DataFrame:
@@ -334,25 +471,59 @@ def _add_cumulative_status_sheet(wb, annual_year: int):
 # ─────────────────────────────────────────────
 # Daily 공급량 분석용 함수
 # ─────────────────────────────────────────────
+RESULT_COLS = [
+    "연",
+    "월",
+    "일",
+    "일자",
+    "요일",
+    "weekday_idx",
+    "nth_dow",
+    "구분",
+    "공휴일여부",
+    "최근N년_평균공급량(MJ)",
+    "최근N년_총공급량(MJ)",
+    "일별비율",
+    "예상공급량(MJ)",
+]
+
+
+def _pick_complete_years(df_daily: pd.DataFrame, target_year: int, target_month: int, n_years: int):
+    """
+    대상연도 이전 연도 중, 대상월의 '일수가 전부 채워진' 연도만 골라
+    가장 최근 n_years 개를 반환.
+    (예: 2026년 12월은 14일까지만 있으므로 2027년 12월 계산에서 제외되고,
+         그만큼 더 과거 연도로 채워서 항상 n_years 개를 확보)
+    반환: (사용연도 리스트(오름차순), 일부만 있어 제외된 연도 리스트)
+    """
+    df_m = df_daily[(df_daily["연도"] < target_year) & (df_daily["월"] == target_month)]
+    df_m = df_m.dropna(subset=["공급량(MJ)"])
+    cnt = df_m.groupby("연도")["일"].nunique()
+
+    complete, partial = [], []
+    for y, c in cnt.items():
+        if c == calendar.monthrange(int(y), target_month)[1]:
+            complete.append(int(y))
+        else:
+            partial.append(int(y))
+
+    complete = sorted(complete, reverse=True)[:n_years]
+    # 사용 구간보다 최근에 있는 불완전 연도만 안내용으로 남김
+    if complete:
+        partial = [y for y in partial if y > min(complete)]
+    return sorted(complete), sorted(partial)
+
+
 def make_daily_plan_table(
     df_daily: pd.DataFrame,
     df_plan: pd.DataFrame,
-    target_year: int = 2026,
+    target_year: int = 2027,
     target_month: int = 1,
     recent_window: int = 3,
 ) -> tuple[pd.DataFrame | None, pd.DataFrame | None, list[int], pd.DataFrame]:
-    cal_df = load_effective_calendar()
     plan_col = _find_plan_col(df_plan)
 
-    all_years = sorted(df_daily["연도"].unique())
-    start_year = target_year - recent_window
-    candidate_years = [y for y in range(start_year, target_year) if y in all_years]
-    if len(candidate_years) == 0:
-        return None, None, [], pd.DataFrame()
-
-    df_pool = df_daily[(df_daily["연도"].isin(candidate_years)) & (df_daily["월"] == target_month)].copy()
-    df_pool = df_pool.dropna(subset=["공급량(MJ)"])
-    used_years = sorted(df_pool["연도"].unique().tolist())
+    used_years, _partial = _pick_complete_years(df_daily, target_year, target_month, recent_window)
     if len(used_years) == 0:
         return None, None, [], pd.DataFrame()
 
@@ -361,22 +532,11 @@ def make_daily_plan_table(
     if df_recent.empty:
         return None, None, used_years, pd.DataFrame()
 
+    # ── 1) 과거 데이터: 요일/공휴일 구분, 그 달 대비 일별 비율 ──
     df_recent = df_recent.sort_values(["연도", "일"]).copy()
     df_recent["weekday_idx"] = df_recent["일자"].dt.weekday  # 0=월, 6=일
 
-    if cal_df is not None:
-        df_recent = df_recent.merge(cal_df, on="일자", how="left")
-        if ("공휴일여부" not in df_recent.columns) and ("공휴일여버" in df_recent.columns):
-            df_recent = df_recent.rename(columns={"공휴일여버": "공휴일여부"})
-        if "공휴일여부" not in df_recent.columns:
-            df_recent["공휴일여부"] = False
-
-        df_recent["공휴일여부"] = df_recent["공휴일여부"].fillna(False).astype(bool)
-        df_recent["명절여부"] = df_recent["명절여부"].fillna(False).astype(bool)
-    else:
-        df_recent["공휴일여부"] = False
-        df_recent["명절여부"] = False
-
+    df_recent = _attach_calendar(df_recent)
     df_recent["is_holiday"] = df_recent["공휴일여부"] | df_recent["명절여부"]
 
     df_recent["is_weekend"] = (df_recent["weekday_idx"] >= 5) | df_recent["is_holiday"]
@@ -386,6 +546,7 @@ def make_daily_plan_table(
     df_recent["month_total"] = df_recent.groupby("연도")["공급량(MJ)"].transform("sum")
     df_recent["ratio"] = df_recent["공급량(MJ)"] / df_recent["month_total"]
 
+    # 그 달의 n번째 해당 요일 (1째 월요일, 2째 월요일 ...)
     df_recent["nth_dow"] = (
         df_recent.sort_values(["연도", "일"])
         .groupby(["연도", "weekday_idx"])
@@ -397,40 +558,18 @@ def make_daily_plan_table(
     w1_mask = df_recent["is_weekday1"]
     w2_mask = df_recent["is_weekday2"]
 
-    ratio_weekend_group = (
-        df_recent[weekend_mask].groupby(["weekday_idx", "nth_dow"])["ratio"].mean()
-        if df_recent[weekend_mask].size > 0 else pd.Series(dtype=float)
-    )
-    ratio_weekend_by_dow = (
-        df_recent[weekend_mask].groupby("weekday_idx")["ratio"].mean()
-        if df_recent[weekend_mask].size > 0 else pd.Series(dtype=float)
-    )
+    def _grp(mask, keys):
+        sub = df_recent[mask]
+        return sub.groupby(keys)["ratio"].mean().to_dict() if len(sub) > 0 else {}
 
-    ratio_w1_group = (
-        df_recent[w1_mask].groupby(["weekday_idx", "nth_dow"])["ratio"].mean()
-        if df_recent[w1_mask].size > 0 else pd.Series(dtype=float)
-    )
-    ratio_w1_by_dow = (
-        df_recent[w1_mask].groupby("weekday_idx")["ratio"].mean()
-        if df_recent[w1_mask].size > 0 else pd.Series(dtype=float)
-    )
+    ratio_weekend_group_dict = _grp(weekend_mask, ["weekday_idx", "nth_dow"])
+    ratio_weekend_by_dow_dict = _grp(weekend_mask, "weekday_idx")
+    ratio_w1_group_dict = _grp(w1_mask, ["weekday_idx", "nth_dow"])
+    ratio_w1_by_dow_dict = _grp(w1_mask, "weekday_idx")
+    ratio_w2_group_dict = _grp(w2_mask, ["weekday_idx", "nth_dow"])
+    ratio_w2_by_dow_dict = _grp(w2_mask, "weekday_idx")
 
-    ratio_w2_group = (
-        df_recent[w2_mask].groupby(["weekday_idx", "nth_dow"])["ratio"].mean()
-        if df_recent[w2_mask].size > 0 else pd.Series(dtype=float)
-    )
-    ratio_w2_by_dow = (
-        df_recent[w2_mask].groupby("weekday_idx")["ratio"].mean()
-        if df_recent[w2_mask].size > 0 else pd.Series(dtype=float)
-    )
-
-    ratio_weekend_group_dict = ratio_weekend_group.to_dict()
-    ratio_weekend_by_dow_dict = ratio_weekend_by_dow.to_dict()
-    ratio_w1_group_dict = ratio_w1_group.to_dict()
-    ratio_w1_by_dow_dict = ratio_w1_by_dow.to_dict()
-    ratio_w2_group_dict = ratio_w2_group.to_dict()
-    ratio_w2_by_dow_dict = ratio_w2_by_dow.to_dict()
-
+    # ── 2) 대상월(예: 2027-01): 같은 방식으로 요일/공휴일/n번째 요일 구분 ──
     last_day = calendar.monthrange(target_year, target_month)[1]
     date_range = pd.date_range(f"{target_year}-{target_month:02d}-01", periods=last_day, freq="D")
 
@@ -440,18 +579,7 @@ def make_daily_plan_table(
     df_target["일"] = df_target["일자"].dt.day
     df_target["weekday_idx"] = df_target["일자"].dt.weekday
 
-    if cal_df is not None:
-        df_target = df_target.merge(cal_df, on="일자", how="left")
-        if ("공휴일여부" not in df_target.columns) and ("공휴일여버" in df_target.columns):
-            df_target = df_target.rename(columns={"공휴일여버": "공휴일여부"})
-        if "공휴일여부" not in df_target.columns:
-            df_target["공휴일여부"] = False
-
-        df_target["공휴일여부"] = df_target["공휴일여부"].fillna(False).astype(bool)
-        df_target["명절여부"] = df_target["명절여부"].fillna(False).astype(bool)
-    else:
-        df_target["공휴일여부"] = False
-        df_target["명절여부"] = False
+    df_target = _attach_calendar(df_target)
 
     df_target["is_holiday"] = df_target["공휴일여부"] | df_target["명절여부"]
     df_target["is_weekend"] = (df_target["weekday_idx"] >= 5) | df_target["is_holiday"]
@@ -496,6 +624,7 @@ def make_daily_plan_table(
 
     df_target["raw"] = df_target.apply(_pick_ratio, axis=1).astype("float64")
 
+    # 과거에 같은 케이스가 없던 날(예: 평일에 낀 공휴일)은 같은 구분의 평균으로 보정
     overall_mean = df_target["raw"].dropna().mean() if df_target["raw"].notna().any() else np.nan
 
     for cat in ["주말/공휴일", "평일1(월·금)", "평일2(화·수·목)"]:
@@ -509,6 +638,7 @@ def make_daily_plan_table(
     if df_target["raw"].isna().all():
         df_target["raw"] = 1.0
 
+    # ── 3) 일별비율 = raw / SUM(raw)  → 합계 100% ──
     raw_sum = df_target["raw"].sum()
     df_target["일별비율"] = (df_target["raw"] / raw_sum) if raw_sum > 0 else (1.0 / last_day)
 
@@ -516,29 +646,22 @@ def make_daily_plan_table(
     df_target["최근N년_총공급량(MJ)"] = df_target["일별비율"] * month_total_all
     df_target["최근N년_평균공급량(MJ)"] = df_target["최근N년_총공급량(MJ)"] / len(used_years)
 
+    # ── 4) 월 사업계획 × 일별비율 = 일별 예상공급량 ──
     row_plan = df_plan[(df_plan["연"] == target_year) & (df_plan["월"] == target_month)]
-    plan_total = float(row_plan[plan_col].iloc[0]) if not row_plan.empty else np.nan
+    plan_total = float(row_plan[plan_col].iloc[0]) if (not row_plan.empty and pd.notna(row_plan[plan_col].iloc[0])) else np.nan
 
     df_target["예상공급량(MJ)"] = (df_target["일별비율"] * plan_total).round(0)
+
+    # 반올림 오차 때문에 월 합계가 계획과 어긋나지 않도록, 비율이 가장 큰 날에 차이를 몰아줌
+    if pd.notna(plan_total):
+        diff = round(plan_total) - df_target["예상공급량(MJ)"].sum()
+        if diff != 0:
+            idx_max = df_target["일별비율"].idxmax()
+            df_target.loc[idx_max, "예상공급량(MJ)"] += diff
+
     df_target = df_target.sort_values("일").reset_index(drop=True)
 
-    df_result = df_target[
-        [
-            "연",
-            "월",
-            "일",
-            "일자",
-            "요일",
-            "weekday_idx",
-            "nth_dow",
-            "구분",
-            "공휴일여부",
-            "최근N년_평균공급량(MJ)",
-            "최근N년_총공급량(MJ)",
-            "일별비율",
-            "예상공급량(MJ)",
-        ]
-    ].copy()
+    df_result = df_target[RESULT_COLS].copy()
 
     df_mat = (
         df_recent.pivot_table(index="일", columns="연도", values="공급량(MJ)", aggfunc="sum")
@@ -554,7 +677,6 @@ def make_daily_plan_table(
 
 
 def _build_year_daily_plan(df_daily: pd.DataFrame, df_plan: pd.DataFrame, target_year: int, recent_window: int):
-    cal_df = load_effective_calendar()
     plan_col = _find_plan_col(df_plan)
 
     all_rows = []
@@ -570,9 +692,10 @@ def _build_year_daily_plan(df_daily: pd.DataFrame, df_plan: pd.DataFrame, target
         )
 
         row_plan = df_plan[(df_plan["연"] == target_year) & (df_plan["월"] == m)]
-        plan_total_mj = float(row_plan[plan_col].iloc[0]) if not row_plan.empty else np.nan
+        plan_total_mj = float(row_plan[plan_col].iloc[0]) if (not row_plan.empty and pd.notna(row_plan[plan_col].iloc[0])) else np.nan
 
         if df_res is None:
+            # 참고할 과거 실적이 전혀 없는 달 → 일수로 균등 배분
             last_day = calendar.monthrange(target_year, m)[1]
             dr = pd.date_range(f"{target_year}-{m:02d}-01", periods=last_day, freq="D")
             tmp = pd.DataFrame({"일자": dr})
@@ -584,17 +707,7 @@ def _build_year_daily_plan(df_daily: pd.DataFrame, df_plan: pd.DataFrame, target
             tmp["요일"] = tmp["weekday_idx"].map(lambda i: weekday_names[i])
             tmp["nth_dow"] = tmp.groupby("weekday_idx").cumcount() + 1
 
-            if cal_df is not None:
-                tmp = tmp.merge(cal_df, on="일자", how="left")
-                if ("공휴일여부" not in tmp.columns) and ("공휴일여버" in tmp.columns):
-                    tmp = tmp.rename(columns={"공휴일여버": "공휴일여부"})
-                if "공휴일여부" not in tmp.columns:
-                    tmp["공휴일여부"] = False
-                tmp["공휴일여부"] = tmp["공휴일여부"].fillna(False).astype(bool)
-                tmp["명절여부"] = tmp["명절여부"].fillna(False).astype(bool)
-            else:
-                tmp["공휴일여부"] = False
-                tmp["명절여부"] = False
+            tmp = _attach_calendar(tmp)
 
             tmp["is_holiday"] = tmp["공휴일여부"] | tmp["명절여부"]
             tmp["is_weekend"] = (tmp["weekday_idx"] >= 5) | tmp["is_holiday"]
@@ -608,23 +721,7 @@ def _build_year_daily_plan(df_daily: pd.DataFrame, df_plan: pd.DataFrame, target
             tmp["최근N년_평균공급량(MJ)"] = np.nan
             tmp["예상공급량(MJ)"] = (tmp["일별비율"] * plan_total_mj).round(0) if pd.notna(plan_total_mj) else np.nan
 
-            df_res = tmp[
-                [
-                    "연",
-                    "월",
-                    "일",
-                    "일자",
-                    "요일",
-                    "weekday_idx",
-                    "nth_dow",
-                    "구분",
-                    "공휴일여부",
-                    "최근N년_평균공급량(MJ)",
-                    "최근N년_총공급량(MJ)",
-                    "일별비율",
-                    "예상공급량(MJ)",
-                ]
-            ].copy()
+            df_res = tmp[RESULT_COLS].copy()
 
         all_rows.append(df_res)
 
@@ -713,6 +810,60 @@ def _make_display_table_gj_m3(df_mj: pd.DataFrame) -> pd.DataFrame:
 
 
 # ─────────────────────────────────────────────
+# 사업계획(월별) 입력/확인 — 엑셀에 없는 연도(예: 2027)는 화면에서 직접 입력/붙여넣기
+# ─────────────────────────────────────────────
+def _plan_input_for_year(df_plan_file: pd.DataFrame, target_year: int) -> pd.DataFrame:
+    """
+    엑셀 계획표에 해당 연도 값이 있으면 그 값으로 채워서 보여주고,
+    없으면 빈 표를 보여줘서 직접 입력(또는 엑셀에서 12개 월 값을 복사해 붙여넣기)하게 함.
+    반환: 해당 연도 12개월의 [연, 월, PLAN_COL(MJ)]
+    """
+    base = (
+        df_plan_file[df_plan_file["연"] == target_year]
+        .drop_duplicates(subset=["월"], keep="last")
+        .set_index("월")[PLAN_COL]
+    )
+
+    init = pd.DataFrame({"월": list(range(1, 13))})
+    if target_year in DEFAULT_PLAN_GJ and len(DEFAULT_PLAN_GJ[target_year]) == 12:
+        init["월별 계획(GJ)"] = [float(v) for v in DEFAULT_PLAN_GJ[target_year]]
+        src_text = "코드에 입력된 기본값"
+    else:
+        init["월별 계획(GJ)"] = init["월"].map(
+            lambda m: mj_to_gj(base[m]) if (m in base.index and pd.notna(base[m])) else np.nan
+        )
+        src_text = "엑셀 파일 값" if init["월별 계획(GJ)"].notna().any() else "입력 필요"
+
+    has_empty = bool(init["월별 계획(GJ)"].isna().any())
+
+    with st.expander(f"📝 {target_year}년 월별 사업계획 입력/수정 (단위: GJ) — {src_text}", expanded=has_empty):
+        st.caption(
+            "엑셀에서 1~12월 값 12개를 복사해서 '월별 계획(GJ)' 열에 붙여넣으면 돼. "
+            "여기서 수정한 값이 아래 일별 분배·다운로드에 그대로 사용돼. (새로고침하면 기본값으로 돌아가니, 영구 변경은 코드의 DEFAULT_PLAN_GJ 수정)"
+        )
+        edited = st.data_editor(
+            init,
+            hide_index=True,
+            disabled=["월"],
+            key=f"plan_editor_{target_year}",
+            use_container_width=True,
+            column_config={
+                "월": st.column_config.NumberColumn("월", format="%d"),
+                "월별 계획(GJ)": st.column_config.NumberColumn("월별 계획(GJ)", min_value=0, format="%.0f"),
+            },
+        )
+
+    out = pd.DataFrame(
+        {
+            "연": int(target_year),
+            "월": edited["월"].astype(int).values,
+            PLAN_COL: pd.to_numeric(edited["월별 계획(GJ)"], errors="coerce").values / MJ_TO_GJ,
+        }
+    )
+    return out
+
+
+# ─────────────────────────────────────────────
 # (추가) 기온 히트맵용 유틸
 # ─────────────────────────────────────────────
 def _normalize_temp_input(df_in: pd.DataFrame) -> pd.DataFrame | None:
@@ -796,7 +947,7 @@ def _render_daily_temp_heatmap(df_temp_all: pd.DataFrame):
             "연도 범위",
             min_value=min_y,
             max_value=max_y,
-            value=(min_y, max_y),
+            value=(max(min_y, max_y - 9), max_y),
             step=1,
             key="temp_year_slider",
         )
@@ -864,28 +1015,52 @@ def _render_daily_temp_heatmap(df_temp_all: pd.DataFrame):
 def tab_daily_plan(df_daily: pd.DataFrame):
     st.subheader("📅 Daily 공급량 분석 — 최근 N년 패턴 기반 일별 계획")
 
-    df_plan = load_monthly_plan()
-    plan_col = _find_plan_col(df_plan)
+    df_plan_file = load_monthly_plan()
 
-    years_plan = sorted(df_plan["연"].unique())
-    default_year_idx = years_plan.index(2026) if 2026 in years_plan else len(years_plan) - 1
+    # 계획 연도: 엑셀에 있는 연도 + (실적 마지막 연도 + 1)  → 현재 데이터 기준 2027
+    last_actual_year = int(df_daily["연도"].max())
+    next_plan_year = last_actual_year + 1
+    years_plan = sorted(set(df_plan_file["연"].unique().tolist()) | {next_plan_year})
+    default_year_idx = years_plan.index(next_plan_year)
 
     col_y, col_m, _ = st.columns([1, 1, 2])
     with col_y:
         target_year = st.selectbox("계획 연도 선택", years_plan, index=default_year_idx)
     with col_m:
-        months_plan = sorted(df_plan[df_plan["연"] == target_year]["월"].unique())
-        default_month_idx = months_plan.index(1) if 1 in months_plan else 0
-        target_month = st.selectbox("계획 월 선택", months_plan, index=default_month_idx, format_func=lambda m: f"{m}월")
+        target_month = st.selectbox("계획 월 선택", list(range(1, 13)), index=0, format_func=lambda m: f"{m}월")
 
-    all_years = sorted(df_daily["연도"].unique())
-    hist_years = [y for y in all_years if y < target_year]
+    target_year = int(target_year)
+
+    # 선택 연도의 월별 사업계획(엑셀 값 or 직접 입력) 반영
+    df_plan_year = _plan_input_for_year(df_plan_file, target_year)
+    df_plan = pd.concat(
+        [df_plan_file[df_plan_file["연"] != target_year], df_plan_year],
+        ignore_index=True,
+    )
+    plan_col = PLAN_COL
+
+    if df_plan_year[PLAN_COL].notna().sum() == 0:
+        st.info(f"{target_year}년 월별 사업계획(GJ)을 위 표에 입력하면 일별 분배가 계산돼.")
+        return
+
+    month_plan_val = df_plan_year.loc[df_plan_year["월"] == target_month, PLAN_COL].iloc[0]
+    if pd.isna(month_plan_val):
+        st.info(f"{target_year}년 {target_month}월 사업계획이 비어 있어. 위 표에 입력해줘.")
+        return
+
+    if not _calendar_covers_year(target_year):
+        st.warning(
+            f"{target_year}년 공휴일/명절 정보가 없어서 토·일만 '주말'로 구분 중이야. "
+            "effective_days_calendar.xlsx 에 해당 연도를 추가하거나 `pip install holidays` 를 하면 자동 반영돼."
+        )
+
+    hist_years = [y for y in sorted(df_daily["연도"].unique()) if y < target_year]
     if len(hist_years) < 1:
         st.warning("해당 연도는 직전 연도가 없어 최근 N년 분석을 할 수 없어.")
         return
 
     slider_min = 1
-    slider_max = min(10, len(hist_years))
+    slider_max = max(1, min(10, len(hist_years)))
 
     col_slider, _ = st.columns([2, 3])
     with col_slider:
@@ -895,13 +1070,17 @@ def tab_daily_plan(df_daily: pd.DataFrame):
             max_value=slider_max,
             value=min(3, slider_max),
             step=1,
-            help="예: 3년을 선택하면 대상연도 직전 3개 연도의 같은 월 데이터를 사용 (단, 해당월 실적 없는 연도는 자동 제외)",
+            help="예: 3년을 선택하면 대상연도 이전 연도 중 해당월 실적이 '전체 일수' 채워진 가장 최근 3개 연도를 사용",
         )
 
+    used_preview, partial_years = _pick_complete_years(df_daily, target_year, target_month, recent_window)
+    partial_note = ""
+    if partial_years:
+        partial_note = f" (※ {', '.join(str(y) for y in partial_years)}년 {target_month}월은 일부 일자만 있어 제외)"
+
     st.caption(
-        f"최근 {recent_window}년 후보({target_year-recent_window}년 ~ {target_year-1}년) "
-        f"{target_month}월 패턴으로 {target_year}년 {target_month}월 일별 계획을 계산. "
-        "(해당월 실적이 없는 연도는 자동 제외)"
+        f"{target_year}년 {target_month}월 일별 계획 = 직전 연도 중 {target_month}월 실적이 전부 있는 "
+        f"최근 {recent_window}년 패턴 × {target_year}년 {target_month}월 사업계획.{partial_note}"
     )
 
     df_result, df_mat, used_years, df_debug = make_daily_plan_table(
@@ -916,7 +1095,7 @@ def tab_daily_plan(df_daily: pd.DataFrame):
         st.warning("해당 연도/월에 대해 선택한 최근 N년 기준으로 계산할 수 있는 데이터가 없어.")
         return
 
-    st.markdown(f"- 실제 학습에 사용된 연도(해당월 실적 존재): **{min(used_years)}년 ~ {max(used_years)}년 (총 {len(used_years)}개)**")
+    st.markdown(f"- 실제 학습에 사용된 연도(해당월 실적 전부 존재): **{', '.join(str(y) for y in used_years)}년 (총 {len(used_years)}개)**")
 
     plan_total_gj = mj_to_gj(float(df_result["예상공급량(MJ)"].sum()))
     st.markdown(
@@ -928,10 +1107,11 @@ def tab_daily_plan(df_daily: pd.DataFrame):
     st.markdown(
         """
 - **주말/공휴일/명절**: **'요일(토/일) + 그 달의 n번째' 기준 평균** (공휴일/명절도 주말 패턴으로 묶음)
-- **평일**: '평일1(월·금)' / '평일2(화·수·목)'로 구분  
+- **평일**: '평일1(월·금)' / '평일2(화·수·목)'로 구분
   기본은 **'요일 + 그 달의 n번째(1째 월요일, 2째 월요일...)' 기준 평균**
 - 일부 케이스 데이터가 부족하면 **'요일 평균'으로 보정**
 - 마지막에 **일별비율 합계가 1이 되도록 정규화(raw / SUM(raw))**
+- **월 사업계획 × 일별비율**로 일별 예상공급량 산출 (반올림 차이는 비율이 가장 큰 날에 반영해 월 합계 = 계획)
         """.strip()
     )
 
@@ -1004,7 +1184,7 @@ def tab_daily_plan(df_daily: pd.DataFrame):
     st.markdown("#### 🧊 3. 최근 N년 일별 실적 매트릭스")
 
     if df_mat is not None:
-        df_mat_gj = df_mat.applymap(mj_to_gj)
+        df_mat_gj = _df_map(df_mat, mj_to_gj)
         fig_hm = go.Figure(
             data=go.Heatmap(
                 z=df_mat_gj.values,
@@ -1074,13 +1254,19 @@ def tab_daily_plan(df_daily: pd.DataFrame):
 
     st.markdown("#### 🗂️ 6. 일일계획 다운로드(연간)")
 
-    years_plan = sorted(df_plan["연"].unique())
+    st.caption(f"{target_year}년 1~12월 사업계획을 각각 1일~말일로 나눈 연간 일별 계획이야. (위에서 입력/수정한 계획 반영)")
+
+    annual_years = sorted(set(df_plan["연"].unique().tolist()) | {target_year})
     annual_year = st.selectbox(
         "연간 계획 연도 선택",
-        years_plan,
-        index=years_plan.index(target_year) if target_year in years_plan else 0,
+        annual_years,
+        index=annual_years.index(target_year),
         key="annual_year_select",
     )
+
+    annual_plan_vals = df_plan[df_plan["연"] == int(annual_year)][PLAN_COL]
+    if annual_plan_vals.notna().sum() < 12:
+        st.warning(f"{annual_year}년 사업계획이 12개월 모두 채워지지 않았어. 빈 달은 일별 계획이 비어서 나와.")
 
     buffer_year = BytesIO()
     df_year_daily, df_month_summary = _build_year_daily_plan(
@@ -1241,13 +1427,27 @@ def tab_daily_monthly_compare(df: pd.DataFrame, df_temp_all: pd.DataFrame):
 # 메인
 # ─────────────────────────────────────────────
 def main():
-    df, df_temp_all = load_daily_data()
+    try:
+        df, df_temp_all, data_source = load_daily_data()
+    except Exception as e:
+        st.error(
+            "일일실적 데이터를 불러오지 못했어. 구글 시트가 '링크가 있는 모든 사용자 보기 가능'인지, "
+            f"시트 컬럼명(일자/공급량(MJ)/공급량(M3)/평균기온(℃))이 맞는지 확인해줘.\n\n오류: {e}"
+        )
+        st.stop()
 
     mode = st.sidebar.radio(
         "좌측 탭 선택",
         ("📅 Daily 공급량 분석", "📊 Daily·Monthly 공급량 비교"),
         index=0,
     )
+
+    st.sidebar.markdown("---")
+    st.sidebar.caption(f"데이터 출처: {data_source}")
+    st.sidebar.caption(f"실적 마지막 일자: {df['일자'].max():%Y-%m-%d}")
+    if st.sidebar.button("🔄 구글 시트 새로고침"):
+        st.cache_data.clear()
+        st.rerun()
 
     if mode == "📅 Daily 공급량 분석":
         st.title("도시가스 공급량 — 일별계획 예측")
